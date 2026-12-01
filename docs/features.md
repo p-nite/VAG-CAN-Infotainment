@@ -6,17 +6,17 @@
 
 ---
 
-## Dashboard & Telemetry (Raspberry Pi 4 — Engine ECU over K-line)
+## Dashboard & Telemetry (Raspberry Pi 4 — Engine ECU over K-line + GPS)
 
 | ID | Feature | Description | Trigger | Hardware | Stack | Original (CAN design) | Status |
 |----|---------|-------------|---------|----------|-------|-----------------------|--------|
-| Pi01 | **Live RPM Gauge** | Displays engine RPM polled from the ECU with OBD PID `010C` | Ignition ON | Pi 4, ELM327 (Bluetooth) | Python, python-obd, HTML/JS | CAN ID `0x280` | 🔲 |
-| Pi02 | **Live Speed Gauge** | Displays vehicle speed polled with OBD PID `010D` — support by this ECU still to be confirmed | Ignition ON | Pi 4, ELM327 (Bluetooth) | Python, python-obd, HTML/JS | CAN ID `0x5A0` | 🔍 |
+| Pi01 | **Live RPM Gauge** | Displays engine RPM polled from the ECU with OBD PID `010C` — verified on a drive, ~3 updates/s | Ignition ON | Pi 4, ELM327 (Bluetooth) | Python, pyserial, HTML/JS | CAN ID `0x280` | 🔲 |
+| Pi02 | **Live Speed Gauge** | Displays vehicle speed from a USB GNSS receiver. OBD PID `010D` returns a fixed 8 km/h on this car ([ADR-021](decisions.md#adr-021-vehicle-speed-from-a-usb-gnss-receiver)) | GPS fix | Pi 4, USB GNSS receiver (u-blox M8) | Python, gpsd, HTML/JS | CAN ID `0x5A0` | 🔲 |
 | Pi03 | **Coolant Temperature Gauge** | Out of scope: the stock cluster already shows it | — | — | — | CAN ID `0x288` | ❌ |
 | Pi04 | **Throttle Position Gauge** | Out of scope: each extra PID lowers the K-line polling rate of RPM and speed | — | — | — | CAN ID `0x380` | ❌ |
 | Pi05 | **Fuel Level Indicator** | Out of scope: the stock cluster already shows it | — | — | — | Powertrain CAN | ❌ |
 | Pi06 | **Engine Oil Temperature** | Out of scope: not reported by this ECU's generic OBD interface | — | — | — | Powertrain CAN | ❌ |
-| Pi07 | **Check Engine Indicator** | Visual alert listing the stored fault codes, read with OBD mode `03` | DTCs present | Pi 4, ELM327 (Bluetooth) | Python, python-obd, HTML/JS | CAN ID `0x480` | 🔲 |
+| Pi07 | **Check Engine Indicator** | Visual alert listing the stored fault codes, read with OBD mode `03` | DTCs present | Pi 4, ELM327 (Bluetooth) | Python, pyserial, HTML/JS | CAN ID `0x480` | 🔲 |
 | Pi08 | **Android Auto Integration** | Full Android Auto on the 7" dashboard screen (navigation, media, calls) | Phone connects via WiFi | Pi 4, 7" touchscreen | HUDIY | — | 🔲 |
 | Pi09 | **60fps Smooth Gauge Animations** | GPU-accelerated CSS transitions that interpolate between polled samples ([ADR-020](decisions.md#adr-020-gauge-animation-with-low-rate-polled-data)) | New sample (a few Hz) | Pi 4 GPU | HTML/CSS | Data at 10–20 Hz | 🔲 |
 
@@ -85,8 +85,10 @@
 | IB02 | **Local Telemetry API** | Expose vehicle data to HUDIY dashboard and mobile app via local REST/WebSocket API | Continuous | Pi 4 | Python, FastAPI | 🔲 |
 | IB03 | **Trip Logger** | Record trip start/end, distance and average speed for reports | Ignition ON/OFF | Pi 4 | Python, SQLite | 🔲 |
 | IB04 | **CAN Signal Database (DBC)** | Cancelled: the Simos 3PE has no CAN to decode — replaced by standard OBD PIDs | — | — | SavvyCAN, cantools | ❌ |
-| IB05 | **OBD Poller** | Connect to the ELM327 over Bluetooth RFCOMM, pin the K-line protocol (`AT SP`) and poll RPM/speed in a task decoupled from the UI ([ADR-019](decisions.md#adr-019-elm327-bluetooth--python-obd-for-rpm-and-speed)) | Ignition ON | Pi 4, ELM327 (Bluetooth) | Python, python-obd | 🔲 |
-| IB06 | **K-line Connection Fix** | Restore OBD2 communication with the ECU (suspected aftermarket radio pulling the K-line to ground) — prerequisite for IB05 | Manual | Multimeter, ELM327 | — | 🔄 |
+| IB05 | **OBD Poller** | Connect to the ELM327 over Bluetooth RFCOMM, pin ISO 9141-2 (`ATSP3`), poll RPM in a task decoupled from the UI and re-init the session after an ignition cycle (`ATPC` + `0100`) ([ADR-019](decisions.md#adr-019-elm327-bluetooth--python-obd-for-rpm-and-speed)). Driver, poller, session recovery and a drive logger are written and verified on a drive from a laptop; integration in the backend is pending | Ignition ON | Pi 4, ELM327 (Bluetooth) | Python, pyserial | 🔄 |
+| IB06 | **K-line Connection Fix** | OBD2 communication with the ECU restored (ISO 9141-2). It failed with the aftermarket radio connected and worked without it, but kept working after the radio was plugged back in — under observation; if it fails again, measure pin 7 against pin 4 at that moment ([ADR-018](decisions.md#adr-018-the-vehicle-has-no-powertrain-can--engine-ecu-is-k-line-only)) | Manual | Multimeter, ELM327 | — | 🔍 |
+| IB07 | **GPS Reader** | Read speed, position and time from the USB GNSS receiver through `gpsd`; set the Pi clock from GPS time; treat speeds below ~5 km/h as 0 ([ADR-021](decisions.md#adr-021-vehicle-speed-from-a-usb-gnss-receiver)) | GPS fix | Pi 4, USB GNSS receiver | Python, gpsd | 🔲 |
+| IB08 | **ECU Speed Signal Check** | Find out why `010D` is fixed at 8 km/h: freeze frame of the stored DTCs, then engine measuring blocks and manufacturer codes with KKL + VCDS-Lite. If repaired, re-test with `obd_logger.py --with-speed` | Manual | Foxwell NT301, KKL cable | VCDS-Lite | 🔍 |
 
 ---
 
@@ -94,14 +96,17 @@
 
 | ID | Idea | Notes |
 |----|------|-------|
-| B01 | **Offline navigation (Organic Maps)** | Pi 4 + USB GPS module — fully independent of phone |
+| B01 | **Offline navigation (Organic Maps)** | Pi 4 + the USB GPS receiver of Pi02 — fully independent of phone |
 | B02 | **OBD-II diagnostic reader** | Reading DTCs moved to Pi07. Still in backlog: clearing DTCs from the dashboard |
-| B06 | **Pulse taps for RPM/speed** | Read the tachometer and VSS pulse wires directly if K-line polling is too slow for the gauges (ADR-019) |
+| B06 | **Pulse taps for RPM/speed** | Read the tachometer and VSS pulse wires directly if K-line polling or GPS is not good enough for the gauges (ADR-019, ADR-021) |
+| B07 | **Speed from RPM × gear ratio** | Detect the engaged gear from RPM against GPS speed, then derive speed from RPM at ~3 updates/s; fall back to GPS with the clutch pressed or in neutral |
+| B08 | **Find my car via SMS** | Pi hands the last parked GPS position to the ESP32 at ignition off; a locate SMS from the app is answered with it. No extra hardware |
+| B09 | **Track the car while parked** | GNSS module on the ESP32 (e.g. NEO-6M, or SIM808 replacing the SIM800L), powered only on a locate request; also needed for B05 |
 | B03 | **Startup animation** | Custom boot screen on 7" display while Pi initialises |
 | B04 | **Voice commands via BLE** | Use phone mic to trigger lock/unlock by voice |
 | B05 | **Geo-fence alert** | SMS alert if car leaves a defined geographic area |
 
 ---
 
-*Last updated: November 2026*
+*Last updated: December 2026*
 *Add new features below the relevant section. Update status as implementation progresses.*

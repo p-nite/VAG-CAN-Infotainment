@@ -416,13 +416,13 @@ The existence of a Comfort CAN is **not yet confirmed**. It will be checked by s
 **Consequences:**
 - The MCP2515 + TJA1050 interface and the SavvyCAN/DBC reverse-engineering workflow no longer apply to the powertrain
 - Engine data is polled (request → response) instead of broadcast, which limits the update rate (ADR-020)
-- Open issue: no generic OBD2 scanner (ELM327 or standalone) could connect to the ECU yet. The suspected cause is the aftermarket radio pulling the K-line to ground. The next step is to measure pin 7 against pin 4 with the ignition on (≈12 V expected) and to retest with the radio unplugged
+- K-line connection — resolved, under observation: at first no OBD2 scanner (ELM327 or a standalone Foxwell NT301) could connect to the ECU. With the aftermarket radio unplugged, both connected over ISO 9141-2. After plugging the radio back in, the ELM327 kept answering, so the radio is the main suspect but not proven (a bad contact in its connector, or interference only in some radio state, are also possible). If the failure comes back, pin 7 is measured against pin 4 at that moment (≈12 V healthy, ≈0 V pulled down) and the radio is unplugged to confirm; the permanent fix would be to isolate the K-line wire in the radio's harness adapter
 
 ---
 
 ## ADR-019: ELM327 Bluetooth + python-obd for RPM and Speed
 
-**Status:** Accepted — pending the K-line connection fix (ADR-018, open issue)
+**Status:** Accepted for RPM and fault codes — verified on a 10-minute drive (2026-12-01) from a laptop, not yet from the Pi. Amended by ADR-021: `010D` returns a fixed value on this car, so speed comes from GPS.
 
 **Context:**
 With only a K-line available (ADR-018), three ways of getting RPM and speed were considered:
@@ -436,12 +436,27 @@ With only a K-line available (ADR-018), three ways of getting RPM and speed were
 The project's focus is software; designing and installing protection circuits is outside the author's experience.
 
 **Decision:**
-Plug an **ELM327 v1.5 Bluetooth adapter** permanently into the OBD2 port and connect to it from the **Raspberry Pi 4's built-in Bluetooth** over RFCOMM (serial port profile). The Python backend uses `python-obd` to poll:
+Plug an **ELM327 v1.5 Bluetooth adapter** permanently into the OBD2 port and connect to it from the **Raspberry Pi 4's built-in Bluetooth** over RFCOMM (serial port profile). The Python backend polls:
 - `010C` — engine RPM
-- `010D` — vehicle speed
+- ~~`010D` — vehicle speed~~ — dropped, see ADR-021
 - Mode `03` — stored fault codes (DTCs), for the check engine alert
 
-The OBD protocol is pinned with `AT SP` (ISO 9141-2 or ISO 14230-4 KWP at 10.4 kbaud, whichever the ECU answers) instead of relying on auto-detection, and adaptive timing (`AT AT2`) is enabled to maximise the polling rate.
+The ECU answers on **ISO 9141-2** (verified with the ELM327 and a Foxwell NT301). The protocol is pinned with `AT SP3` instead of relying on auto-detection, which the v1.5 clone handles poorly. The initialisation sequence verified on the car is:
+
+```
+ATZ        reset
+ATE0       echo off
+ATSP3      ISO 9141-2, fixed
+ATST FF    maximum response timeout
+0100       triggers the 5-baud init ("BUS INIT: ...OK") and returns the supported PIDs
+```
+
+Values are decoded as RPM = ((A × 256) + B) / 4 and speed = A km/h. `python-obd` was the first choice, but it sends extra commands that a v1.5 clone may not handle, so the poller talks to the ELM327 over the serial port directly with `pyserial` (`Pi/backend/hardware_drivers/elm327.py`).
+
+**Session recovery:** the ELM327 stays powered when the ignition is off and keeps its K-line session, so after an ignition cycle `010C` returns `NO DATA` (not `UNABLE TO CONNECT`). Reconnecting the Bluetooth link does not help. What was verified to work is closing the protocol with `ATPC` and repeating `0100` to redo the bus init. The poller therefore:
+1. After several consecutive `NO DATA` answers, sends `ATPC` + `0100`
+2. If the init fails, waits 1–2 s and retries in a loop — this also covers the time until the car is started
+3. If the RFCOMM link drops, or the adapter stops answering AT commands (which only the adapter answers, so the ECU cannot be the cause), closes and reopens the serial port
 
 Coolant temperature and fuel level are **out of scope**: the stock instrument cluster already shows them, so duplicating them does not justify the extra work.
 
@@ -452,11 +467,12 @@ Coolant temperature and fuel level are **out of scope**: the stock instrument cl
 - Fault code reading comes for free, which was previously a backlog item (B02)
 
 **Consequences:**
-- Update rate limited to a few Hz (to be measured on the car) — handled in the dashboard by ADR-020
-- PID `010D` may be unsupported if the speed sensor is wired straight to the cluster instead of the ECU; to be checked with PID `0100` (supported PIDs)
+- Update rate limited to a few Hz — handled in the dashboard by ADR-020. Measured on a 10-minute drive (2026-12-01, `Pi/tools/obd_logger.py`): **~0.32 s per request, ~3 requests/s**, with no timeouts. The first ~3 requests after each bus init take ~1.3 s while the adapter adapts its timing. With only RPM polled, the gauge gets ~3 updates/s
+- RPM confirmed against the drive: ~830 rpm at idle, smooth climbs and drops at each gear change, ~2450 rpm at a noted 50 km/h. `0100` returned `41 00 BE 3E A8 11`, which lists `0D` (speed) as supported, but its value is fixed (ADR-021)
+- Session recovery confirmed on 3 ignition cycles during the drive: the ECU keeps answering for 13–17 s after the ignition is cut (power latch), then 3 `NO DATA` trigger `ATPC` + `0100` and the bus init takes ~3.8 s. No manual action was needed
 - Cheap ELM327 v1.5 clones can be unreliable with K-line protocols; a different adapter may be needed
-- The adapter stays powered from OBD2 pin 16; battery drain must be checked if the car is parked for long periods
-- If the refresh rate turns out to be insufficient, tapping the tachometer/VSS pulses (second option above) remains the upgrade path for those two signals
+- The adapter stays powered from OBD2 pin 16 with the ignition off (observed: it did not reset when the ignition was cut); battery drain must be checked if the car is parked for long periods
+- If the refresh rate turns out to be insufficient, tapping the tachometer pulses (second option above) remains the upgrade path for RPM
 
 ---
 
@@ -478,9 +494,46 @@ ADR-009 assumed CAN data arriving at 10–20 Hz. Over K-line each value is a req
 
 **Consequences:**
 - The needle trails the real value by roughly one polling interval — acceptable for display, not precise enough for a shift light
-- The polling interval must be measured on the car and fed into the dashboard configuration
+- Measured interval for RPM: ~0.33 s (ADR-019), so the RPM needle transition starts at ~330 ms. The speed needle follows the GPS update interval instead (1 s by default, ADR-021)
 
 ---
 
-*Last updated: November 2026*
+## ADR-021: Vehicle Speed from a USB GNSS Receiver
+
+**Status:** Accepted — receiver not yet installed
+
+**Context:**
+On a 10-minute drive (2026-12-01) PID `010D` answered **8 km/h in all 485 answers with the engine running** — at idle while parked, stopped at a roundabout and with the speedometer at a steady 50 km/h — and 0 km/h with the engine off. The raw answer was `41 0D 08`, so it is not a decoding error: the ECU reports a fixed value instead of the real speed.
+
+The likely cause is that the ECU does not receive the speed signal (a substitute value), for example after the accident repair or because of the aftermarket radio harness, which on VAG cars can carry the speed signal. It is not confirmed. The checks are the freeze frame of the stored fault codes (a realistic speed there would mean the signal used to arrive) and, with a KKL cable and VCDS-Lite, the engine measuring blocks and manufacturer fault codes.
+
+Options for the dashboard speed:
+
+| Option | Effort | Notes |
+|---|---|---|
+| USB GNSS receiver on the Pi | Low, software only | True speed, 1–10 Hz; no fix in tunnels; also gives position and time |
+| Tap the VSS pulse wire | Medium | Matches the speedometer, real time; needs locating the wire and a 12 V → 3.3 V protection circuit |
+| Read the cluster (17) or ABS (03) measuring blocks over KW1281 | High | Needs a KKL cable instead of the ELM327 on the same K-line, and the protocol is even slower |
+| Compute speed from RPM × gear ratio | Medium | Needs a speed reference to detect the gear; fails with the clutch pressed or in neutral |
+
+**Decision:**
+Read speed from a **USB GNSS receiver** with a u-blox M8 chip (GPS + GLONASS, optionally Galileo), USB-A plug and a 2 m cable, read through **`gpsd`** on the Pi. The receiver sits near the windscreen and plugs into a **USB 2.0 port** (USB 3.0 ports on the Pi 4 are known to interfere with GNSS reception). The speed is the Doppler-based speed reported by the receiver (`TPV.speed` in `gpsd`), not the difference between two positions.
+
+**Rationale:**
+- Software only, in line with the project's focus; no wiring into the car
+- The same receiver gives **position** (trip routes, last parked position) and **time** (the Pi has no battery-backed clock, so logs and trips would otherwise have wrong timestamps when there is no internet)
+- Doppler speed is typically within ~1 km/h at steady speed in open sky, more accurate than the speedometer
+
+**Consequences:**
+- The speedometer reads 3–8 % above the real speed by design, so the dashboard shows a lower value than the cluster unless a correction factor is applied. The factor can be measured with the drive logger (speedometer notes against GPS speed)
+- No speed in tunnels and underground car parks; the gauge shows the last value or "--"
+- After several days parked the first fix can take 30 s or more; later starts take a few seconds
+- Below ~5 km/h the GPS speed is noisy and is treated as 0
+- 1 Hz by default, so the needle lags ~1 s in hard acceleration; the receiver can be configured up to 5–10 Hz
+- If the ECU speed signal is repaired, `010D` can be re-tested with `obd_logger.py --with-speed` and this decision revisited
+- Opens the way to a "find my car" feature: the Pi hands the last parked position to the ESP32, which answers a locate SMS. Tracking the car while parked would need a GNSS module on the ESP32 itself
+
+---
+
+*Last updated: December 2026*
 *ADR-001 to ADR-017: initial design and planning phase (CAN-based). ADR-018 onwards: redesign after vehicle validation (K-line).*

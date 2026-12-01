@@ -4,7 +4,7 @@ This document describes the software architecture of the Ibiza Smart Car project
 
 The document has two parts:
 
-- **[Current design (K-line)](#current-design-k-line)** — what is being built. The engine ECU is read over its K-line diagnostic interface through an ELM327 adapter.
+- **[Current design (K-line)](#current-design-k-line)** — what is being built. The engine ECU is read over its K-line diagnostic interface through an ELM327 adapter; vehicle speed comes from a USB GPS receiver, because the ECU reports a fixed speed ([ADR-021](decisions.md#adr-021-vehicle-speed-from-a-usb-gnss-receiver)).
 - **[Original design (CAN)](#original-design-can--superseded)** — the first design, which assumed a Powertrain CAN and a Comfort CAN. It was superseded after testing on the car showed that the engine ECU (Siemens Simos 3PE) has no CAN interface. See [ADR-018](decisions.md#adr-018-the-vehicle-has-no-powertrain-can--engine-ecu-is-k-line-only). This design is also preserved at the git tag `v0-can-design`.
 
 Dotted arrows mark links that depend on a pending verification (whether the car has a Comfort CAN).
@@ -22,12 +22,14 @@ graph TD
     ECU[SEAT Ibiza 6L Engine ECU \n Siemens Simos 3PE \n K-line diagnostics]
     Comfort[SEAT Ibiza 6L \n Comfort electronics \n bus type unconfirmed]
     Phone([Android Application])
+    GNSS([GNSS satellites])
     System[Custom Infotainment System]
 
     User -->|Interacts with UI in the dashboard| System
     User -->|Interacts with mobile app| Phone
     Phone <-->|Sends commands and retrieves data| System
-    System -->|Requests RPM, speed and fault codes| ECU
+    System -->|Requests RPM and fault codes| ECU
+    GNSS -->|Speed, position, time| System
     System -.->|Locks, lights, door status| Comfort
 
     classDef container fill:#1168bd,stroke:#0b4884,color:#ffffff
@@ -35,29 +37,30 @@ graph TD
     classDef actor fill:#08427b,stroke:#052e56,color:#ffffff
 
     class System container
-    class ECU,Comfort,Phone external
+    class ECU,Comfort,Phone,GNSS external
     class User actor
 ```
 
 ---
 
 ## Level 2: Container Architecture
-The Raspberry Pi reads the engine ECU through an ELM327 adapter plugged into the OBD2 port and paired over Bluetooth. The ESP32 keeps its role for keyless entry and remote control; how it reaches the locks depends on whether the car has a Comfort CAN.
+The Raspberry Pi reads the engine ECU through an ELM327 adapter plugged into the OBD2 port and paired over Bluetooth, and reads speed, position and time from a USB GPS receiver through `gpsd`. The ESP32 keeps its role for keyless entry and remote control; how it reaches the locks depends on whether the car has a Comfort CAN.
 
 ```mermaid
 graph TD
     User([Driver])
     Phone([Android Application\n«Dart / Flutter»])
-    ECU[Engine ECU Simos 3PE \n «K-line, ISO 9141-2 / KWP2000»]
+    ECU[Engine ECU Simos 3PE \n «K-line, ISO 9141-2»]
     Comfort[Comfort network \n «unconfirmed: CAN 100 kbps or discrete wiring»]
 
     subgraph System [Custom Infotainment System]
         subgraph RPi [Raspberry Pi 4]
             UI[HUDIY Interface \n «HTML / CSS / JS»]
-            Backend[Telemetry Backend \n «Python / python-obd»]
+            Backend[Telemetry Backend \n «Python / pyserial, gpsd»]
         end
 
         ELM[ELM327 v1.5 \n «Hardware, OBD2 port, Bluetooth»]
+        GPS[USB GPS receiver \n «Hardware, u-blox M8, USB 2.0»]
 
         subgraph Micro [ESP32 Microcontroller]
             ESP[Controller Logic \n «C++»]
@@ -81,6 +84,7 @@ graph TD
 
     Backend <-->|AT commands + OBD PIDs «Bluetooth RFCOMM»| ELM
     ELM <-->|Request / response «K-line, pin 7»| ECU
+    GPS -->|NMEA «USB, gpsd»| Backend
 
     ESP -.->|Wake/Lock/Lights| SN
     SN -.->|CAN Bus 100kbps| Comfort
@@ -92,34 +96,36 @@ graph TD
 
     class RPi,Micro container
     class UI,Backend,ESP component
-    class ELM,SIM,TTP,SN,ECU,Comfort,Phone external
+    class ELM,GPS,SIM,TTP,SN,ECU,Comfort,Phone external
     class User actor
 ```
 
 ---
 
 ## Level 3: Component Architecture (Raspberry Pi)
-The Python backend keeps the MVC structure of the original design. The change is in the Controller layer: an **OBD Controller** polls the ECU through the ELM327 and replaces the CAN Controller and the DBC Decoder. Because the ECU answers at only a few Hz, polling runs in its own task and the View interpolates between samples ([ADR-020](decisions.md#adr-020-gauge-animation-with-low-rate-polled-data)).
+The Python backend keeps the MVC structure of the original design. The change is in the Controller layer: an **OBD Controller** polls the ECU through the ELM327 and replaces the CAN Controller and the DBC Decoder. Because the ECU answers at only a few Hz, polling runs in its own task and the View interpolates between samples ([ADR-020](decisions.md#adr-020-gauge-animation-with-low-rate-polled-data)). The OBD Controller also restores the K-line session after an ignition cycle (`ATPC` + `0100`) and reopens the serial port if the Bluetooth link drops ([ADR-019](decisions.md#adr-019-elm327-bluetooth--python-obd-for-rpm-and-speed)). A **GPS Controller** reads speed, position and time from `gpsd`, because the ECU's speed PID returns a fixed value ([ADR-021](decisions.md#adr-021-vehicle-speed-from-a-usb-gnss-receiver)).
 
 ```mermaid
 graph TD
     Driver([Driver])
     Phone([Mobile App])
     ELM[ELM327 «Bluetooth RFCOMM»]
+    GPS[USB GPS receiver «gpsd»]
     ESP32Link[ESP32 «Serial USB»]
 
     subgraph Pi [Raspberry Pi 4 «Python / MVC»]
 
         %% View Layer
         subgraph ViewLayer [View — HUDIY Dashboard]
-            Gauges[Gauge Components\n«HTML / CSS / JS»\nRPM, Speed]
+            Gauges[Gauge Components\n«HTML / CSS / JS»\nRPM, Speed from GPS]
             Alerts[Alert Overlay\n«HTML / JS»\nCheck Engine from DTCs]
             AndroidAuto[Android Auto\n«HUDIY»\nNav, Media, Calls]
         end
 
         %% Controller Layer
         subgraph ControllerLayer [Controller — Backend Python]
-            ObdCtrl[OBD Controller\n«obd_controller.py»\nPolls 010C / 010D, reads DTCs]
+            ObdCtrl[OBD Controller\n«obd_controller.py»\nPolls 010C, reads DTCs,\nre-inits session after ignition cycle]
+            GpsCtrl[GPS Controller\n«gps_controller.py»\nSpeed, position, clock sync]
             EspCtrl[ESP Controller\n«esp_controller.py»\nReads Serial USB from ESP32]
             WsServer[WebSocket Server\n«ws_server.py / FastAPI»\nPushes JSON on each new sample]
             BleCtrl[BLE Controller\n«ble_controller.py»\nSends reports to Mobile App]
@@ -134,13 +140,15 @@ graph TD
     end
 
     %% External connections
-    ELM -->|python-obd| ObdCtrl
+    ELM -->|pyserial| ObdCtrl
+    GPS -->|gpsd client| GpsCtrl
     ESP32Link -->|Serial USB| EspCtrl
     Driver -->|Views| Gauges
     Phone <-->|BLE| BleCtrl
 
     %% Controller → Model (dependencies)
     ObdCtrl -->|Updates| VehicleState
+    GpsCtrl -->|Updates| VehicleState
     EspCtrl -->|Updates| VehicleState
     VehicleState -->|Feeds| TripLogger
     TripLogger -->|Writes to| DB
@@ -161,9 +169,9 @@ graph TD
     classDef database fill:#438dd5,stroke:#2e6295,color:#ffffff
 
     class Pi container
-    class Gauges,Alerts,AndroidAuto,ObdCtrl,EspCtrl,WsServer,BleCtrl,VehicleState,TripLogger component
+    class Gauges,Alerts,AndroidAuto,ObdCtrl,GpsCtrl,EspCtrl,WsServer,BleCtrl,VehicleState,TripLogger component
     class DB database
-    class ELM,ESP32Link external
+    class ELM,GPS,ESP32Link external
     class Driver,Phone actor
 ```
 
