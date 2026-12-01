@@ -1,0 +1,3 @@
+__pycache__/
+# Drive logs: copy the ones worth keeping (e.g. as replay fixtures) somewhere tracked
+logs/
